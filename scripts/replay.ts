@@ -42,11 +42,30 @@ async function boot(o: any = {}) {
     ;(hooks[f && m.command ? `${ev}:${m.command}` : ev] ??= []).push(f ?? m)
     return { catch() {} }
   })
-  const store = new Map<string, any>(Object.entries(o.store ?? {}))
+  // A Map is a store other sessions share.
+  const store: Map<string, any> = o.store instanceof Map ? o.store : new Map(Object.entries(o.store ?? {}))
+  const versions: Map<string, number> = ((store as any).versions ??= new Map())
   const $: any = {
     state: new Map(),
-    store: { get: async (k: string) => store.get(k), set: async (k: string, v: unknown) => void store.set(k, v) },
-    clock: { now: async () => clock, every: (ms: number, fn: () => void) => timers.push({ ms, fn }) },
+    store: {
+      get: async (k: string, how?: any) => (how?.isVersioned ? { value: store.get(k), version: versions.get(k) ?? 0 } : store.get(k)),
+      set: async (k: string, v: unknown, how?: any) => {
+        const version = versions.get(k) ?? 0
+        if (how && how.ifVersion !== version) return { isSet: false, version }
+        store.set(k, v)
+        versions.set(k, version + 1)
+        return { isSet: true, version: version + 1 }
+      },
+    },
+    clock: {
+      now: async () => {
+        const meanwhile = o.onNow
+        o.onNow = undefined
+        await meanwhile?.()
+        return clock
+      },
+      every: (ms: number, fn: () => void) => timers.push({ ms, fn }),
+    },
     ui: {
       toast: (t: string) => log.toasts.push(t),
       notify: async (t: string) => (log.toasts.push(t), { isSent: true }),
@@ -85,6 +104,8 @@ async function boot(o: any = {}) {
       while (!(await g.next()).done);
       await settle()
     },
+    /** One 15s Warm check. */
+    tick: () => timers.forEach(t => t.ms === 15_000 && t.fn()),
     /** Time passes with the 15s Warm check running. */
     pass: async (ms: number) => {
       for (const end = clock + ms; clock < end; ) {
@@ -280,6 +301,44 @@ console.log("12. Warm's savings: one re-write a run, less every ping")
   check('pings, saved $', [s.log.forks, today(s).toFixed(2)], [8, '2.89'])
   const run = (await s.fire('command.run:cache-status')).text.match(/This run: ≈\$([\d.]+)/)?.[1]
   check('and /cache-status agrees', run, '2.89')
+}
+
+console.log('13. Two sessions warming at once each count their own run')
+{
+  const o = { store: new Map([['autoWarmAt', 300_000]]), fork: () => ({ isAnswered: true, usage: usage(452_000, 0) }) }
+  const both = [await boot({ ...o }), await boot({ ...o })]
+  for (const s of both) await s.reply(usage(450_000, 2000))
+  for (let i = 0; i < 8 * 60; i++) {
+    clock += 15_000
+    for (const s of both) s.tick()
+    await settle()
+  }
+  check('pings, saved $', [both.map(s => s.log.forks), today(both[0]!).toFixed(2)], [[2, 2], '6.87'])
+  await both[0]!.fire('turn.start')
+  const run = (await both[1]!.fire('command.run:cache-status')).text.match(/This run: ≈\$([\d.]+)/)?.[1]
+  check('one stops, the other still reports its own', run, '3.44')
+}
+
+console.log('14. /cache-refresh waits as long as a 429 asked')
+for (const wait of [3600, 60]) {
+  const s = await boot({ http: () => ({ status: 429, ok: false, headers: { 'retry-after': String(wait) }, text: '' }) })
+  await settle()
+  const said = (await s.fire('command.run:cache-refresh')).text
+  check(`${wait}s: requests, says so`, [s.log.http, /wait until/.test(said)], [1, true])
+  clock += wait * 1000 + 1000
+  await s.fire('command.run:cache-refresh')
+  check('asks again after it', s.log.http, 2)
+}
+
+console.log('15. /clear just as a ping lands')
+{
+  const h = held()
+  const s = await warmed({ fork: () => h.wait })
+  await s.pass(55 * MIN)
+  s.o.onNow = () => s.fire('session.end', { reason: 'clear' })
+  h.release({ isAnswered: true, usage: usage(452_000, 0) })
+  await new Promise(r => setTimeout(r, 40))
+  check('the new conversation is not called cached', s.snap().cache.lastAt, null)
 }
 
 console.log(failed ? `\n${failed} failed` : '\nall passed')

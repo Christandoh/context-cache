@@ -21,7 +21,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ContextCacheCache, ContextCacheLimit, ContextCacheSnapshot, ContextCacheWarming } from '../types'
+import type { ContextCacheCache, ContextCacheLimit, ContextCacheSnapshot, ContextCacheWarming, ContextCacheWarmRun } from '../types'
 import {
   buildContext,
   buildView,
@@ -74,12 +74,12 @@ const WARM_PROMPT = 'Keep-alive ping for the prompt cache. Reply with only: ok'
 let warmInFlight = false
 /** The last successful ping of this warming run, for the notice line. */
 let lastPing: { at: number; read: number } | null = null
-/** This warming run for /cache-status, kept in the store so a reload keeps it. */
-type WarmRun = { startedAt: number; until: number; pings: { at: number; read: number }[] }
+/** In $.state, not the store: a reload keeps it, and other sessions have their own. */
+const warmRunAtom = atom({ plugin: 'context-cache', key: 'warmRun' } as const, null)
 
 async function startWarmRun($: EngineInterface, startedAt: number, until: number) {
   lastPing = null
-  await $.store.set('warmRun', { startedAt, until, pings: [] } satisfies WarmRun)
+  await update($, warmRunAtom, () => ({ startedAt, until, pings: [] }))
 }
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
@@ -181,7 +181,7 @@ async function statusReport($: EngineInterface): Promise<string> {
     priceLine(snap?.model, snap?.context?.used ?? 0),
     ...tallyLines(await readDays($)),
     `Warming: ${warmUntil === null ? 'off' : `on until ${fmtClock(warmUntil)}; ${warming ? warmNotice(warming, snap!.context)[0] : 'no note'}`}`,
-    ...(warmUntil === null ? [] : warmRunLines((await $.store.get('warmRun')) as WarmRun | null | undefined, snap, warming, await $.clock.now())),
+    ...(warmUntil === null ? [] : warmRunLines(await read($, warmRunAtom), snap, warming, await $.clock.now())),
     `Auto-warm: ${(await autoWarmAt($)) === 0 ? 'off (/cache-autowarm sets it)' : `when quiet with a context over ${fmtTokens(await autoWarmAt($))}${autoHeld ? '; held off until the next reply' : ''}`}`,
     `Full report: ${cwd ? `${cwd}/` : ''}${DIAG_FILE}`,
   ]
@@ -245,7 +245,14 @@ function fetchAccount($: EngineInterface, now: number): Promise<boolean> {
     }))
 }
 
+/** Until when a 429 asked every session to wait, or null once that has passed. */
+async function accountHeldUntil($: EngineInterface, now: number): Promise<number | null> {
+  const until = await $.store.get('accountHeldUntil')
+  return typeof until === 'number' && until > now ? until : null
+}
+
 async function askAccount($: EngineInterface, now: number): Promise<boolean> {
+  if ((await accountHeldUntil($, now)) !== null) return false
   const diag: AccountDiag = { at: now, authKind: 'none', status: null, ok: null, topLevelKeys: [], windows: [], fableMatched: [], bodyPreview: '', error: null }
   lastAccount = diag
   try {
@@ -261,10 +268,10 @@ async function askAccount($: EngineInterface, now: number): Promise<boolean> {
     diag.ok = res.ok
     diag.bodyPreview = res.text.slice(0, 2000)
     if (res.status === 429) {
-      // Back off a whole interval (or what retry-after asks) before trying again.
-      // The claim moves on so that no session asks before then.
+      // The claim holds every session back a whole interval; this, for as long as
+      // retry-after asks, and /cache-refresh too.
       const retry = Number(res.headers['retry-after'])
-      await $.store.set('accountAskedAt', now + (Number.isFinite(retry) && retry > 0 ? Math.max(0, retry * 1000 - ACCOUNT_EVERY_MS) : 0))
+      if (Number.isFinite(retry) && retry > 0) await $.store.set('accountHeldUntil', (await $.clock.now()) + retry * 1000)
       return false
     }
     if (!res.ok) return false
@@ -328,9 +335,9 @@ async function doRefresh($: EngineInterface) {
   }
 
   const asked = await $.store.get('accountAskedAt')
-  if (typeof asked === 'number' && now - asked < ACCOUNT_EVERY_MS) await adoptShared($)
+  await adoptShared($)
   // Not waited for: it can take 30s. A new reading refreshes again.
-  else void fetchAccount($, now).then(isNew => (isNew ? refresh($) : undefined))
+  if (typeof asked !== 'number' || now - asked >= ACCOUNT_EVERY_MS) void fetchAccount($, now).then(isNew => (isNew ? refresh($) : undefined))
   // A reload empties module memory but not the session's snapshot: a recent
   // account reading there still stands, so Fable does not blink out meanwhile.
   if (accountLimits === null && prev.limitsSource === 'account' && now - prev.updatedAt < 10 * ACCOUNT_EVERY_MS) {
@@ -472,10 +479,15 @@ async function readDays($: EngineInterface): Promise<{ today: string; days: Days
 }
 
 async function addToTally($: EngineInterface, add: Partial<Totals>) {
-  const { today, days } = await readDays($)
-  const t = days[today] ?? NONE
-  const sum = (k: keyof Totals) => t[k] + (add[k] ?? 0)
-  await $.store.set('tallyDays', { ...days, [today]: { freed: sum('freed'), freedUsd: sum('freedUsd'), pings: sum('pings'), pingUsd: sum('pingUsd') } })
+  // Every session adds to it: when another wrote since the read, read again.
+  for (let isSet = false; !isSet; ) {
+    const { version } = await $.store.get('tallyDays', { isVersioned: true })
+    const { today, days } = await readDays($)
+    const t = days[today] ?? NONE
+    const sum = (k: keyof Totals) => t[k] + (add[k] ?? 0)
+    const next = { ...days, [today]: { freed: sum('freed'), freedUsd: sum('freedUsd'), pings: sum('pings'), pingUsd: sum('pingUsd') } }
+    ;({ isSet } = await $.store.set('tallyDays', next, { ifVersion: version }))
+  }
 }
 
 function tallyLines({ today, days }: { today: string; days: Days }): string[] {
@@ -504,7 +516,7 @@ function tallyLines({ today, days }: { today: string; days: Days }): string[] {
 const pingSaving = (read: number, isFirst: boolean, price: Price) => read * ((isFirst ? price.write : 0) - price.read)
 
 /** The current Warm run: when it started and ends, each ping, and what it saved (as addToTally counts it). */
-function warmRunLines(run: WarmRun | null | undefined, snap: ContextCacheSnapshot | null, warming: ContextCacheWarming | null, now: number): string[] {
+function warmRunLines(run: ContextCacheWarmRun | null,snap: ContextCacheSnapshot | null, warming: ContextCacheWarming | null, now: number): string[] {
   if (!run) return []
   const last = run.pings.at(-1)
   const price = snap ? priceOf(snap.model, snap.cache.ttlMs, last?.read ?? 0) : null
@@ -607,7 +619,6 @@ function whyNoWarm(cache: ContextCacheCache, now: number): string | null {
 async function stopWarm($: EngineInterface, why: string) {
   autoHeld = true
   await update($, warmUntilAtom, () => null)
-  await $.store.set('warmRun', null)
   $.ui.toast(`Warm off, ${why}.`)
 }
 
@@ -662,18 +673,24 @@ async function warmTick($: EngineInterface) {
   try {
     const r = await $.model.fork({ prompt: WARM_PROMPT })
     if (!r.isAnswered && r.reason === 'nothing-to-fork') return stopWarm($, 'nothing cached')
-    // A /clear, compaction or model switch meanwhile: the ping was over a conversation that is gone.
-    if ((await current($)).cache.lastAt !== cache.lastAt) return
     const u = 'usage' in r ? r.usage : undefined
     const missed = u ? u.cache_creation_input_tokens + u.input_tokens : 0
     if (u && u.cache_read_input_tokens > missed) {
       const at = await $.clock.now()
-      lastPing = { at, read: u.cache_read_input_tokens }
-      const run = (await $.store.get('warmRun')) as WarmRun | null | undefined
-      if (run) await $.store.set('warmRun', { ...run, pings: [...run.pings, lastPing] })
-      await patchCache($, { lastAt: at })
-      const price = priceOf(snap.model, cache.ttlMs, lastPing.read)
-      await addToTally($, { pings: 1, pingUsd: price ? pingSaving(lastPing.read, !run?.pings.length, price) : 0 })
+      // Checked as it is written: after a /clear, compaction or model switch
+      // meanwhile, the ping was over a conversation that is gone.
+      let isSame = false
+      await update($, snapshotAtom, s => {
+        isSame = s?.cache.lastAt === cache.lastAt
+        return s && isSame ? { ...s, cache: { ...s.cache, lastAt: at } } : s
+      })
+      if (!isSame) return
+      const ping = { at, read: u.cache_read_input_tokens }
+      lastPing = ping
+      const isFirst = !(await read($, warmRunAtom))?.pings.length
+      await update($, warmRunAtom, run => (run ? { ...run, pings: [...run.pings, ping] } : run))
+      const price = priceOf(snap.model, cache.ttlMs, ping.read)
+      await addToTally($, { pings: 1, pingUsd: price ? pingSaving(ping.read, isFirst, price) : 0 })
     }
     else if (missed > 0 && (await read($, warmUntilAtom)) !== null) await stopWarm($, 'ping missed the cache')
     // else an API error: the next tick retries while the cache is still warm
@@ -897,9 +914,11 @@ export const register: Register = on => {
   on('command.run', { command: 'cache-status' }, async $ => ({ text: await statusReport($) }))
 
   on('command.run', { command: 'cache-refresh' }, async $ => {
-    await fetchAccount($, await $.clock.now())
+    const now = await $.clock.now()
+    await fetchAccount($, now)
     await refresh($)
-    return { text: 'Context & cache panel refreshed.' }
+    const until = await accountHeldUntil($, now)
+    return { text: `Context & cache panel refreshed${until === null ? '' : `, except the account figures: Anthropic asked to wait until ${fmtClock(until)}`}.` }
   })
 
   on('command.run', { command: 'cache-scale' }, async ($, e) => {

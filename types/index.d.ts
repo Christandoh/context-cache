@@ -64,6 +64,13 @@ export type ContextCacheWarming = {
   nextAt: number
 }
 
+/** One run of Warm, from switching on to stopping: each ping that read the cache, and the tokens it read. */
+export type ContextCacheWarmRun = {
+  startedAt: number
+  until: number
+  pings: { at: number; read: number }[]
+}
+
 /** A Clear or Compact: the context before and after it, in tokens. */
 export type ContextCacheSaved = {
   kind: 'clear' | 'compact'
@@ -82,6 +89,8 @@ declare module 'claude-code' {
       pxPerCell: number
       /** Keep-warm: when it switches itself off, epoch milliseconds; null while off. */
       warmUntil: number | null
+      /** This session's warming run, for /cache-status and what it saved; stands after warming stops, until the next. */
+      warmRun: ContextCacheWarmRun | null
       /** /cache-mini: the band drawn as one line. */
       isMini: boolean
     }
