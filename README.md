@@ -69,7 +69,7 @@ Two limits of the platform worth knowing. The desktop app's ordinary chat has no
 
 `/cache` hides or shows the card.
 
-`/cache-status` prints a diagnostics report. It lists which apps are attached, what the mod has drawn, where each figure came from, whether warming is on, and how the last account usage request went, down to the HTTP status and which window matched Fable. It also totals what was saved, today and over the last 7 days: the tokens Clear and Compact took out, and the Warm pings that kept the cache, each with the cache re-write it spared at list price. While Warm is on it adds the run itself: when it started, when it ends, the time of each ping, and what one ping costs against the re-write it saves. A Prices line names the list prices the money comes from, or says your model is missing from the list in `hooks/model.ts`, which is why the panel would then show tokens without money. The full report also lands in `context-cache-status.json` in the session's working directory.
+`/cache-status` prints a diagnostics report. It lists which apps are attached, what the mod has drawn, where each figure came from, whether warming is on, and how the last account usage request went, down to the HTTP status and which window matched Fable. It also totals what was saved, today and over the last 7 days: the tokens Clear and Compact took out, and the Warm pings that kept the cache, with what they saved at list price: one cache re-write for each stretch of warming, less the cost of its pings. While Warm is on it adds the run itself: when it started, when it ends, the time of each ping, what one ping costs, and what the run has saved. A Prices line names the list prices the money comes from, or says your model is missing from the list in `hooks/model.ts`, which is why the panel would then show tokens without money. The full report also lands in `context-cache-status.json` in the session's working directory.
 
 `/cache-pane` opens the card as a pane, on any device.
 
@@ -95,9 +95,9 @@ Every figure has a named source. One is worked out rather than reported. Files i
 | Session and weekly limits | the rate-limit headers of every reply, so they move with each message. The headers can trail the account endpoint by a point, so when both describe the same window the panel shows the higher of the two, which matches `/usage` |
 | Fable, and any reset time a header lacks | Anthropic's account usage endpoint (`api.anthropic.com/api/oauth/usage`), called through Claude Code with your session's own login, so the mod never sees the token. Asked at most once every 5 minutes across all your open sessions, and on `/cache-refresh`. The first session to ask leaves a note in the mod's store, and the others use the reading it saves rather than asking too. A 429 holds them all back for as long as the endpoint says. Each good reading is saved, so a reopened chat that has not had a reply yet, and whose request is turned away (the endpoint answers 429 when many sessions ask), shows the last saved figures instead of nothing; windows that have reset since are left out. Fable is the `limits[]` item whose scope names Fable, matched by name so a moved key still works |
 | Time % | worked out from each window's reset time and its length (5h or 7d) |
-| Cache TTL (5m or 60m) | read from the `cache_creation` usage of your last response in the transcript, or from Claude Code's own report when you switch model; remembered across sessions |
+| Cache TTL (5m or 60m) | read from each reply's usage, from the transcript when a session opens, or from Claude Code's own report when you switch model; remembered across sessions |
 | Last cache write | each reply in the main conversation as it arrives, mid-turn included (or, on resume, how long ago the last response was) |
-| Prices (≈$) | the session's model from Claude Code, priced from a list in `hooks/model.ts`: input and cache-read list prices, with a cache write at 2× input for the 1-hour cache and 1.25× for 5 minutes. On a subscription you don't pay per token, so read it as how much of your limits the tokens would use. An unknown model shows tokens only |
+| Prices (≈$) | the session's model from Claude Code, priced from a list in `hooks/model.ts`: input and cache-read list prices, with a cache write at 2× input for the 1-hour cache and 1.25× for 5 minutes. Haiku 5.5 costs more above 100k tokens, and the list allows for that. On a subscription you don't pay per token, so read it as how much of your limits the tokens would use. An unknown model shows tokens only |
 | What Clear or Compact saved | the context before, and again once Claude Code reports the new size |
 | Hit % | cache reads divided by (cache reads + cache writes + uncached input), for the last reply during a turn and for the whole turn once it ends |
 
@@ -124,7 +124,10 @@ Check it with:
 
 ```
 claude plugin validate .
+bun scripts/replay.ts
 ```
+
+The second replays the hooks against a simulated engine, with no network and no paid pings, through situations that once went wrong: prices per model, missed pings, a slow account request, `/resume`, a message sent mid-ping.
 
 `hooks/register.tsx` holds the hooks: data collection, the commands and the band. `hooks/model.ts` is the maths, thresholds and copy, with no drawing in it. `hooks/view.tsx` draws the terminal version in cells and the desktop version as the SVG panel plus the host's buttons. `hooks/panel-svg.ts` lays the design out as SVG at its real pixel sizes, measuring text with the font widths in `hooks/metrics.ts`. `types/index.d.ts` is the mod's `$.state` contract.
 

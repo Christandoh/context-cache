@@ -87,16 +87,21 @@ export const TTL_1H = HOUR
 // ── Prices ─────────────────────────────────────────────────────────────────
 
 // ponytail: list prices copied by hand ($ per million tokens: input, cache
-// read), as of 2026-10-13; update when Anthropic changes them. Matched by
+// read), as of 2026-12-30; update when Anthropic changes them. Matched by
 // prefix, most specific first, so `claude-opus-5-5[1m]` finds Opus 5.5.
 const PRICES: [string, number, number][] = [
+  ['claude-fable-5-2', 8, 0.2],
+  ['claude-mythos-5-2', 8, 0.2],
   ['claude-fable-5-1', 10, 0.25],
   ['claude-mythos-5-1', 10, 0.25],
   ['claude-fable-5', 10, 1],
   ['claude-mythos-5', 10, 1],
+  ['claude-opus-5-6', 4, 0.2],
   ['claude-opus-5-5', 4, 0.2],
   ['claude-opus-5', 5, 0.5],
   ['claude-opus-4', 5, 0.5],
+  ['claude-sonnet-5-6', 2, 0.1],
+  ['claude-sonnet-5-5', 2, 0.1],
   ['claude-sonnet-5', 2, 0.2],
   ['claude-sonnet-4', 3, 0.3],
   ['claude-haiku-5-5', 0.1, 0.01],
@@ -106,14 +111,16 @@ const PRICES: [string, number, number][] = [
 /** $ per token to read the cache, and to write it (2× input for the 1-hour cache, 1.25× for 5 minutes); null for an unknown model. */
 export type Price = { read: number; write: number }
 
-/** The list prices in $ per million tokens, or null for a model missing from the list. */
-export function listPrice(model: string | null | undefined): { input: number; read: number } | null {
+/** The list prices in $ per million tokens for a prompt of this size, or null for a model missing from the list. */
+export function listPrice(model: string | null | undefined, promptTokens: number): { input: number; read: number } | null {
+  // The one model priced by prompt length.
+  if (model?.startsWith('claude-haiku-5-5') && promptTokens > 100_000) return { input: 0.5, read: 0.05 }
   const row = model ? PRICES.find(([p]) => model.startsWith(p)) : undefined
   return row ? { input: row[1], read: row[2] } : null
 }
 
-export function priceOf(model: string | null | undefined, ttlMs: number): Price | null {
-  const list = listPrice(model)
+export function priceOf(model: string | null | undefined, ttlMs: number, promptTokens: number): Price | null {
+  const list = listPrice(model, promptTokens)
   if (!list) return null
   return { read: list.read / 1e6, write: (list.input * (ttlMs === TTL_5M ? 1.25 : 2)) / 1e6 }
 }
@@ -590,7 +597,7 @@ export function buildView(
   while (size !== 'd' && rowsFor(size, true) > maxRows) {
     size = size === 'a' ? 'c' : size === 'b' ? 'c' : 'd'
   }
-  const price = priceOf(snap.model, snap.cache.ttlMs)
+  const price = priceOf(snap.model, snap.cache.ttlMs, snap.context?.used ?? 0)
   const isShort = isShortNotice(size)
   // Priced wordings first (long, then short), then the same without money;
   // the desktop takes the one its size class names.
@@ -661,7 +668,7 @@ export function buildView(
 export function miniLine(snap: ContextCacheSnapshot, now: number, columns: number): string {
   const cache = cacheView(snap.cache, now)
   const ctx = snap.context
-  const price = priceOf(snap.model, snap.cache.ttlMs)
+  const price = priceOf(snap.model, snap.cache.ttlMs, ctx?.used ?? 0)
   const live = cache.state === 'warm' || cache.state === 'cooling'
   const left = live
     ? snap.cache.ttlMs < 10 * 60_000
